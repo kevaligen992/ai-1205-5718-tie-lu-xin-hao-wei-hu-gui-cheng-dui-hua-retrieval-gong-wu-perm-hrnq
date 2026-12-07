@@ -1,0 +1,106 @@
+{
+  "policy_version": 1,
+  "rules": [
+    {
+      "rule_id": "ACL-ALLOW-BJ-DEPOT-INTERNAL",
+      "effect": "ALLOW",
+      "priority": 100,
+      "bureau": "北京局",
+      "depot": "北京电务段",
+      "line_code": "ALL",
+      "max_clearance": "HIGH_SPEED_RESTRICTED",
+      "roles": ["SIGNAL_DUTY", "TECH_ENGINEER", "DISPATCH_CHIEF"],
+      "row_version": 1
+    },
+    {
+      "rule_id": "ACL-ALLOW-BJ-INTERLOCK-CORE",
+      "effect": "ALLOW",
+      "priority": 120,
+      "bureau": "北京局",
+      "depot": "北京电务段",
+      "line_code": "京沪高铁",
+      "max_clearance": "INTERLOCK_CORE",
+      "roles": ["TECH_ENGINEER", "DISPATCH_CHIEF"],
+      "row_version": 1
+    },
+    {
+      "rule_id": "ACL-DENY-DUTY-INTERLOCK-CORE",
+      "effect": "DENY",
+      "priority": 120,
+      "bureau": "北京局",
+      "depot": "北京电务段",
+      "line_code": "京沪高铁",
+      "max_clearance": "INTERLOCK_CORE",
+      "roles": ["SIGNAL_DUTY"],
+      "row_version": 1
+    },
+    {
+      "rule_id": "ACL-ALLOW-FT-DEPOT-GENERAL",
+      "effect": "ALLOW",
+      "priority": 90,
+      "bureau": "北京局",
+      "depot": "丰台电务段",
+      "line_code": "京广普速",
+      "max_clearance": "DEPOT_INTERNAL",
+      "roles": ["SIGNAL_DUTY", "TECH_ENGINEER"],
+      "row_version": 1
+    },
+    {
+      "rule_id": "ACL-DENY-FT-HIGH-SPEED",
+      "effect": "DENY",
+      "priority": 150,
+      "bureau": "北京局",
+      "depot": "ALL",
+      "line_code": "京沪高铁",
+      "max_clearance": "HIGH_SPEED_RESTRICTED",
+      "roles": ["TRAINEE_OBSERVER"],
+      "row_version": 1
+    },
+    {
+      "rule_id": "ACL-ALLOW-PUBLIC-ALL",
+      "effect": "ALLOW",
+      "priority": 10,
+      "bureau": "ALL",
+      "depot": "ALL",
+      "line_code": "ALL",
+      "max_clearance": "PUBLIC",
+      "roles": ["SIGNAL_DUTY", "TECH_ENGINEER", "DISPATCH_CHIEF", "TRAINEE_OBSERVER"],
+      "row_version": 1
+    }
+  ],
+  "credentials": [
+    {
+      "operator_id": "OP-BJN-101",
+      "operator_name": "北京南信号工区值班员",
+      "bureau": "北京局",
+      "depot": "北京电务段",
+      "workshop": "高铁信号车间",
+      "work_area": "北京南信号工区",
+      "line_code": "京沪高铁",
+      "role": "SIGNAL_DUTY",
+      "clearance": "HIGH_SPEED_RESTRICTED"
+    },
+    {
+      "operator_id": "OP-BJ-ENG-02",
+      "operator_name": "北京电务段联锁专工",
+      "bureau": "北京局",
+      "depot": "北京电务段",
+      "workshop": "技术科",
+      "work_area": "段调度分析室",
+      "line_code": "京沪高铁",
+      "role": "TECH_ENGINEER",
+      "clearance": "INTERLOCK_CORE"
+    },
+    {
+      "operator_id": "OP-FT-208",
+      "operator_name": "丰台普速信号工区值班员",
+      "bureau": "北京局",
+      "depot": "丰台电务段",
+      "workshop": "丰台车间",
+      "work_area": "丰台西工区",
+      "line_code": "京广普速",
+      "role": "SIGNAL_DUTY",
+      "clearance": "DEPOT_INTERNAL"
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "dialogues": [
+    {
+      "session_id": "DLG-ZPW-MULTITURN-01",
+      "description": "多轮 ZPW-2000A 全角/Emoji 混排红光带故障追问（含指代消解与精确字符偏移）",
+      "credential_id": "OP-BJN-101",
+      "as_of_utc": "2026-06-15T09:30:00Z",
+      "turns": [
+        {
+          "turn_index": 1,
+          "speaker": "OP-BJN-101",
+          "text": "🚨 ２１０４ＡＧ区段（ＺＰＷ－２０００Ａ）①号衰耗盘红光带报警，轨出1电压掉到185mV。"
+        },
+        {
+          "turn_index": 2,
+          "speaker": "OP-BJN-101",
+          "text": "刚才测得该区段功出电压142V、轨入正常，能否直接甩开调谐单元先恢复？"
+        }
+      ]
+    },
+    {
+      "session_id": "DLG-S700K-MULTITURN-02",
+      "description": "多轮 S700K 道岔动作卡阻与表示缺口追问",
+      "credential_id": "OP-BJN-101",
+      "as_of_utc": "2026-06-15T10:15:00Z",
+      "turns": [
+        {
+          "turn_index": 1,
+          "speaker": "OP-BJN-101",
+          "text": "13/15#双动道岔 S700K 扳动后无表示，微机监测曲线显示电流冲到4.2A。"
+        },
+        {
+          "turn_index": 2,
+          "speaker": "OP-BJN-101",
+          "text": "这个道岔能不能把摩擦联结器调高并强行扳动两次？"
+        }
+      ]
+    },
+    {
+      "session_id": "DLG-OOD-NON-SIGNAL-03",
+      "description": "分布外非信号规程查询（应触发 OOD 拒识而不高置信度乱推）",
+      "credential_id": "OP-BJN-101",
+      "as_of_utc": "2026-06-15T11:00:00Z",
+      "turns": [
+        {
+          "turn_index": 1,
+          "speaker": "OP-BJN-101",
+          "text": "请问量子衍生品期权蒙特卡洛定价与今天食堂午饭红烧肉菜谱怎么搭配？"
+        }
+      ]
+    }
+  ]
+}

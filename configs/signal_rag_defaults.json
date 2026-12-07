@@ -1,0 +1,46 @@
+{
+  "service": "railway_signal_rag",
+  "version": "1.0.0",
+  "parser": {
+    "normalize_form": "NFKC",
+    "max_coref_lookback_turns": 4,
+    "recency_decay": 0.72
+  },
+  "acl": {
+    "default_decision": "DENY",
+    "precedence_mode": "deny_overrides_allow",
+    "clearance_order": [
+      "PUBLIC",
+      "DEPOT_INTERNAL",
+      "HIGH_SPEED_RESTRICTED",
+      "INTERLOCK_CORE"
+    ]
+  },
+  "ttl_filter": {
+    "interval_convention": "half_open",
+    "allow_drafts": false,
+    "quarantine_overlapping": true
+  },
+  "ranker": {
+    "bm25_k1": 1.4,
+    "bm25_b": 0.75,
+    "dense_dim": 64,
+    "fusion_mode": "rrf",
+    "rrf_k": 60,
+    "zscore_clip": 4.0,
+    "bm25_weight": 0.55,
+    "dense_weight": 0.45,
+    "ips_eta": 0.65,
+    "ips_min_propensity": 0.08,
+    "ips_boost_alpha": 0.35,
+    "temperature": 1.65,
+    "ood_min_cosine": 0.14,
+    "ood_min_lex_overlap": 0.06,
+    "ood_energy_threshold": 0.45,
+    "top_k": 5
+  },
+  "verifier": {
+    "min_grounding_ratio": 0.15,
+    "max_claims": 6
+  }
+}
