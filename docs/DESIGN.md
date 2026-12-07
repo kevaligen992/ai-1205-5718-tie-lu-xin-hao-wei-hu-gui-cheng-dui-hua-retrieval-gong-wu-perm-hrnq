@@ -43,6 +43,8 @@
 - 权限与时效前置不变量：未经站段/密级 ACL 放行或非 `ACTIVE` 状态、不在 `[effective_from, effective_to)` 窗口内的条文严禁进入检索评分与引文核验。
 - 跨模块缓存一致性：`rail_rule_versioner` 提交任一废止或 ACL 收紧后，`combined_epoch_hash`、`policy_epoch_hash`、`revision_epoch_hash` 同步刷新并触发 `depot_acl_pruner`、`techrule_ttl_filter`、`signal_hybrid_ranker` 缓存失效，`signal_rag_journal` 对账确保当前纪元零引用作废条文。
 - 标度与数值不变性：对极端 Logits `±800` 与 `Decimal` 高精度参考实现误差 `< 1e-6`；BM25 原始分正比例放大 `100x` 后 RRF 与 Z-Score 融合排序结果保持逐位一致；ACL 规则列表任意洗牌后裁剪结果不变。
+- 降密生效与零泄漏不变量：凭证授权在解析后的授权屏障处按 `credential_downgrade` 当前密级解析；降密在查询中途提交时，其后的 ACL 裁剪、评分、核验与签发裁决全部使用新密级。降密后的依据单、检索候选与签发裁决只含当前 `allowed ∩ valid` 条文原文，被抽走条文仅以 `rule_id/作用域/密级/ACL 原因码` 元数据出现，且 `issuance_signing.LeakageCheck` 对全部证据串扫描被抽走条文逐句片段必须 `passed=true`。
+- 降密幂等与同问回读不变量：同一 `downgrade_id` 的任意次超时重试只产生一次密级变更、一个 `credential_events` 事件与一次 `credential_version` 递增；同一 `query_id` 的每次查询按序追加签发记录（`seq` 单调），降密前 `FULLY_SIGNED` 与降密后 `PARTIALLY_SIGNED`/`NO_SIGNABLE_BASIS` 均可按序号回读，后一版裁决不得携带前一版中已越权条文的引文或结论原文。
 
 ## 5. 运行边界与非目标范围
 

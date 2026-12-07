@@ -81,6 +81,17 @@
       "clearance": "HIGH_SPEED_RESTRICTED"
     },
     {
+      "operator_id": "OP-BJN-DG-07",
+      "operator_name": "北京南信号工区值班员（降密演练凭证）",
+      "bureau": "北京局",
+      "depot": "北京电务段",
+      "workshop": "高铁信号车间",
+      "work_area": "北京南信号工区",
+      "line_code": "京沪高铁",
+      "role": "SIGNAL_DUTY",
+      "clearance": "DEPOT_INTERNAL"
+    },
+    {
       "operator_id": "OP-BJ-ENG-02",
       "operator_name": "北京电务段联锁专工",
       "bureau": "北京局",

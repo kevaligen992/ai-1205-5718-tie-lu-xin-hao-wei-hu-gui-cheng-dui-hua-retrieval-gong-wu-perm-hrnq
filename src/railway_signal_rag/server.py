@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import uuid
 from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
+from .credential_downgrade import CredentialDowngradeRequest
 from .depot_acl_pruner import RuleClauseAccess
 from .interlock_turn_parser import TurnUtterance
 from .pipeline import SignalRagEngine
@@ -20,10 +22,13 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness probe and current WAL epoch snapshot"},
     {"method": "GET", "path": "/routes", "summary": "Structured JSON API route catalog"},
     {"method": "GET", "path": "/api/v1/signal/journal", "summary": "List troubleshooting vouchers and invalidation events"},
-    {"method": "POST", "path": "/api/v1/signal/query", "summary": "Execute multi-turn RAG troubleshooting query"},
+    {"method": "POST", "path": "/api/v1/signal/query", "summary": "Execute multi-turn RAG troubleshooting query with issuance verdict"},
+    {"method": "GET", "path": "/api/v1/signal/issuance", "summary": "Read back signed issuance documents of one same query across downgrades (?query_id=&seq=)"},
+    {"method": "POST", "path": "/api/v1/signal/credentials/downgrade", "summary": "Idempotent personal credential clearance downgrade (same downgrade_id retry applies once)"},
     {"method": "POST", "path": "/api/v1/signal/acl/prune", "summary": "Preview pre-retrieval depot ACL pruning"},
     {"method": "POST", "path": "/api/v1/signal/rules/mutate", "summary": "Optimistic-locked rule abolition or ACL tightening"},
     {"method": "POST", "path": "/api/v1/signal/degraded-check", "summary": "Execute degraded OOD/stale-version/revocation suite"},
+    {"method": "POST", "path": "/api/v1/signal/downgrade-drill", "summary": "Run the mixed general+section before/after downgrade read-back drill"},
 )
 
 
@@ -62,7 +67,9 @@ class SignalRagRequestHandler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
+        query = parse_qs(parsed_url.query)
         engine = self.server.engine
         if path == "/healthz":
             _, _, snapshot = engine.versioner.get_snapshot()
@@ -95,6 +102,37 @@ class SignalRagRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/v1/signal/issuance":
+            query_id = (query.get("query_id", [""])[0] or "").strip()
+            if not query_id:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "ERR_QUERY_ID_REQUIRED", "detail": "Provide ?query_id=..."},
+                )
+                return
+            seq_raw = query.get("seq", [""])[0]
+            seq = int(seq_raw) if seq_raw.strip() else None
+            if seq is not None:
+                issuance = engine.read_issuance(query_id, seq)
+                if issuance is None:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": "ERR_ISSUANCE_NOT_FOUND", "query_id": query_id, "seq": seq},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, {"query_id": query_id, "issuance": issuance})
+                return
+            history = engine.read_issuance_history(query_id)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "query_id": query_id,
+                    "issuance_count": len(history),
+                    "issuances": history,
+                },
+            )
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "ERR_ROUTE_NOT_FOUND", "path": path})
 
     def do_POST(self) -> None:
@@ -121,13 +159,63 @@ class SignalRagRequestHandler(BaseHTTPRequestHandler):
             ]
             cred_id = str(body.get("credential_id", "OP-BJN-101"))
             session_id = str(body.get("session_id", "HTTP-SESSION-1"))
+            query_id = body.get("query_id")
+            query_id = str(query_id) if query_id else None
             as_of = body.get("as_of_utc")
             try:
-                result = engine.query_troubleshooting(session_id, turns, cred_id, as_of_utc=as_of)
+                result = engine.query_troubleshooting(
+                    session_id, turns, cred_id, as_of_utc=as_of, query_id=query_id
+                )
             except KeyError as exc:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "ERR_UNKNOWN_CREDENTIAL", "detail": str(exc)})
                 return
             self._send_json(HTTPStatus.OK, result)
+            return
+
+        if path == "/api/v1/signal/credentials/downgrade":
+            try:
+                request = CredentialDowngradeRequest(
+                    credential_id=str(body["credential_id"]),
+                    new_clearance=str(body["new_clearance"]),
+                    downgrade_id=str(
+                        body.get("downgrade_id")
+                        or body.get("idempotency_key")
+                        or f"DGD-{uuid.uuid4().hex[:16]}"
+                    ),
+                    reason=str(body.get("reason", "HTTP credential downgrade")),
+                    actor_id=str(body.get("actor_id", "CREDENTIAL_AUTHORITY")),
+                )
+            except KeyError as exc:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "ERR_INVALID_DOWNGRADE_PAYLOAD", "detail": f"Missing field: {exc}"},
+                )
+                return
+            if bool(body.get("timeout_retry")):
+                report = engine.deliver_credential_downgrade_with_timeout_retry(request)
+                status = HTTPStatus.OK if report["applied_once"] else HTTPStatus.CONFLICT
+                self._send_json(status, report)
+                return
+            outcome = engine.apply_credential_downgrade(request)
+            code = outcome["outcome"]["reason_code"]
+            if code == "ERR_UNKNOWN_CREDENTIAL":
+                status = HTTPStatus.NOT_FOUND
+            elif code in {"ERR_INVALID_CLEARANCE", "ERR_DOWNGRADE_TARGET_NOT_LOWER"}:
+                status = HTTPStatus.CONFLICT
+            else:
+                status = HTTPStatus.OK
+            self._send_json(status, outcome)
+            return
+
+        if path == "/api/v1/signal/downgrade-drill":
+            case_path = body.get("case_path")
+            report = engine.run_credential_downgrade_drill(
+                case_path=str(case_path) if case_path else None
+            )
+            self._send_json(
+                HTTPStatus.OK if report.get("all_checks_passed") else HTTPStatus.UNPROCESSABLE_ENTITY,
+                report,
+            )
             return
 
         if path == "/api/v1/signal/acl/prune":

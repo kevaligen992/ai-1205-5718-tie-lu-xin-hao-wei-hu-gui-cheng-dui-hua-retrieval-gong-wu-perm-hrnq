@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import tempfile
+import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
-from .core.signal_db import read_json_file, resolve_writable_state_dir
+from .core.signal_db import atomic_write_json, read_json_file, resolve_writable_state_dir
+from .credential_downgrade import (
+    CredentialDowngradeRequest,
+    CredentialDowngradeService,
+)
 from .depot_acl_pruner import (
     AclEffect,
     AclPolicyRule,
@@ -38,6 +44,12 @@ from .signal_hybrid_ranker import (
     SignalHybridRankerService,
 )
 from .signal_rag_journal import SignalRagJournalService
+from .issuance_signing import (
+    AdjudicationContext,
+    ClauseMeta,
+    IssuanceSigningService,
+    IssuanceStatus,
+)
 from .techrule_ttl_filter import (
     RevisionChainStatus,
     RuleRevisionRecord,
@@ -167,6 +179,12 @@ class SignalRagEngine:
             max_claims=int(ver_cfg.get("max_claims", 6)),
         )
         self.journal = SignalRagJournalService(state_dir=self.state_dir)
+        # Mutable personal credentials (downgrade state) and per-query issuance registry.
+        self.credential_downgrade = CredentialDowngradeService(
+            state_dir=self.state_dir,
+            seed_credentials=tuple(self.credentials_by_id.values()),
+        )
+        self.issuance_signing = IssuanceSigningService(state_dir=self.state_dir)
         self._sync_downstream_catalogs()
 
     def _sync_downstream_catalogs(self) -> tuple[list[VersionedRuleState], list[VersionedAclState], Any]:
@@ -203,7 +221,13 @@ class SignalRagEngine:
 
     def resolve_credential(self, credential_or_id: DepotCredential | str) -> DepotCredential:
         if isinstance(credential_or_id, DepotCredential):
+            # An explicit credential object is a caller-pinned snapshot.
             return credential_or_id
+        current = self.credential_downgrade.get_credential(credential_or_id)
+        if current is not None:
+            # Always authorize against the latest committed personal clearance,
+            # including a downgrade that landed mid-query.
+            return current
         if credential_or_id in self.credentials_by_id:
             return self.credentials_by_id[credential_or_id]
         raise KeyError(f"Unknown credential_id: {credential_or_id}")
@@ -214,14 +238,26 @@ class SignalRagEngine:
         turns: Sequence[TurnUtterance],
         credential: DepotCredential | str,
         as_of_utc: str | None = None,
+        query_id: str | None = None,
+        authorization_hook: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        """Run full multi-turn RAG pipeline: parse -> ACL prune -> TTL filter -> rank -> verify -> journal."""
-        cred = self.resolve_credential(credential)
+        """Run full multi-turn RAG pipeline: parse -> ACL prune -> TTL filter -> rank -> verify -> adjudicate -> journal."""
         eval_ts = as_of_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rules, _, snapshot = self._sync_downstream_catalogs()
         rules_by_id = {r.rule_id: r for r in rules}
 
         parsed = self.turn_parser.parse_dialogue(session_id=session_id, turns=turns)
+
+        # Authorization boundary barrier: a downgrade committed inside this hook (or by a
+        # concurrent actor while the query is paused here) is observed by the credential
+        # resolution and ACL pruning that follow, so the mid-query downgrade governs.
+        if authorization_hook is not None:
+            authorization_hook()
+
+        cred = self.resolve_credential(credential)
+        cred_state = self.credential_downgrade.get_state(cred.operator_id)
+        credential_version = cred_state.credential_version if cred_state is not None else 1
+        active_downgrade_id = cred_state.last_downgrade_id if cred_state is not None else None
 
         clause_access_list = [
             RuleClauseAccess(
@@ -297,12 +333,56 @@ class SignalRagEngine:
             status=sheet.status,
         )
 
+        # ---- Issuance adjudication: decide which content can still be signed ----
+        clause_meta = {
+            r.rule_id: ClauseMeta(
+                rule_id=r.rule_id,
+                clause_family_id=r.clause_family_id,
+                subsystem=r.subsystem,
+                clearance_level=r.clearance_level,
+                bureau=r.bureau,
+                depot=r.depot,
+                line_code=r.line_code,
+                title=r.title,
+                raw_text=r.raw_text,
+            )
+            for r in rules
+        }
+        acl_decisions = {d.clause_rule_id: d for d in prune_report.decisions}
+        prior_issuance = self.issuance_signing.read_issuance(query_id) if query_id else None
+        verdict_ctx = AdjudicationContext(
+            query_id=query_id,
+            session_id=session_id,
+            query_text=parsed.expanded_query or parsed.raw_text,
+            operator_id=cred.operator_id,
+            credential_clearance=cred.clearance,
+            credential_version=credential_version,
+            downgrade_id=active_downgrade_id,
+            recorded_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            sheet=sheet,
+            clause_meta=clause_meta,
+            acl_decisions=acl_decisions,
+            candidate_titles=[(c.rule_id, c.title) for c in rank_resp.candidates],
+            prior_issuance=prior_issuance,
+        )
+        verdict = self.issuance_signing.adjudicate(verdict_ctx)
+        if query_id is not None:
+            verdict = self.issuance_signing.record(verdict)
+
         return {
             "voucher_id": voucher.voucher_id,
+            "query_id": query_id,
             "session_id": session_id,
             "operator_id": cred.operator_id,
+            "credential_state": {
+                "operator_id": cred.operator_id,
+                "clearance": cred.clearance,
+                "credential_version": credential_version,
+                "last_downgrade_id": active_downgrade_id,
+            },
             "as_of_utc": ttl_result.as_of_utc,
             "epoch_snapshot": asdict(snapshot),
+            "issuance": verdict.to_dict(),
             "parsed_query": {
                 "raw_text": parsed.raw_text,
                 "normalized_text": parsed.normalized_text,
@@ -385,6 +465,322 @@ class SignalRagEngine:
             "epoch_snapshot": asdict(outcome.snapshot),
             "propagation": asdict(outcome.propagation) if outcome.propagation else None,
         }
+
+    # ------------------------------------------------------------------
+    # Personal credential downgrade + same-query issuance read-back
+    # ------------------------------------------------------------------
+
+    def apply_credential_downgrade(
+        self, request: CredentialDowngradeRequest
+    ) -> dict[str, Any]:
+        """Apply an idempotent personal-credential downgrade and propagate cache/audit effects."""
+        outcome = self.credential_downgrade.apply_downgrade(request)
+        journal_event_id: str | None = None
+        if outcome.applied:
+            _, _, snapshot = self.versioner.get_snapshot()
+            # Personal clearance is part of the ACL cache digest and ranker corpus;
+            # clear defensively so no stale pre-downgrade decision can be reused.
+            self.acl_pruner.invalidate_cache()
+            self.hybrid_ranker.invalidate_cache(snapshot.combined_epoch_hash)
+            invalidation = self.journal.log_invalidation(
+                event_id=outcome.event_id or f"CRED-EVT-{uuid.uuid4().hex[:12]}",
+                target_kind="PERSONAL_CREDENTIAL",
+                rule_id=request.credential_id,
+                new_version=outcome.credential_version_after or 0,
+                new_policy_epoch_hash=snapshot.policy_epoch_hash,
+                new_revision_epoch_hash=snapshot.revision_epoch_hash,
+                invalidated_modules=("depot_acl_pruner", "signal_hybrid_ranker"),
+                reason=(
+                    f"Personal credential downgrade {outcome.from_clearance}->"
+                    f"{outcome.to_clearance} key={request.downgrade_id}: {request.reason}"
+                ),
+            )
+            journal_event_id = invalidation.event_id
+        return {"outcome": outcome.to_dict(), "journal_event_id": journal_event_id}
+
+    def deliver_credential_downgrade_with_timeout_retry(
+        self, request: CredentialDowngradeRequest
+    ) -> dict[str, Any]:
+        """Deliver one downgrade with a simulated first-attempt timeout and same-key retry.
+
+        The first attempt commits server-side but its response is lost (timeout); the
+        retry carries the same ``downgrade_id`` and must be an idempotent replay, so the
+        credential clearance/version and event log change exactly once.
+        """
+        first = self.apply_credential_downgrade(request)
+        first_outcome = first["outcome"]
+        second = self.apply_credential_downgrade(request)
+        second_outcome = second["outcome"]
+        event_count = self.credential_downgrade.event_count_for_key(request.downgrade_id)
+        applied_once = (
+            bool(first_outcome["applied"])
+            and bool(second_outcome["replayed"])
+            and not bool(second_outcome["applied"])
+            and event_count == 1
+            and first_outcome["credential_version_after"]
+            == second_outcome["credential_version_after"]
+        )
+        return {
+            "downgrade_id": request.downgrade_id,
+            "credential_id": request.credential_id,
+            "transport": "timeout_then_idempotent_retry",
+            "attempts": [
+                {
+                    "attempt": 1,
+                    "transport_result": "TIMEOUT_AFTER_SERVER_COMMIT",
+                    "delivery_timeout": True,
+                    "result": first,
+                },
+                {
+                    "attempt": 2,
+                    "transport_result": "IDEMPOTENT_RETRY",
+                    "delivery_timeout": False,
+                    "result": second,
+                },
+            ],
+            "applied_once": applied_once,
+            "credential_event_count": event_count,
+            "replay_count": 1 if second_outcome["replayed"] else 0,
+            "final_outcome": second_outcome,
+        }
+
+    def read_issuance(self, query_id: str, seq: int | None = None) -> dict[str, Any] | None:
+        """Read back one signed issuance document for a stable query identity."""
+        return self.issuance_signing.read_issuance(query_id, seq)
+
+    def read_issuance_history(self, query_id: str) -> list[dict[str, Any]]:
+        """Read back every signing of the same question in sequence order."""
+        return self.issuance_signing.read_history(query_id)
+
+    def run_credential_downgrade_drill(self, case_path: str | Path | None = None) -> dict[str, Any]:
+        """Run the canonical mixed general+section sample through before/after downgrade read-back.
+
+        Timeline: (1) sign the same mixed question under the original credential;
+        (2) deliver the downgrade with a timeout-retry of the same idempotency key;
+        (3) re-run/read-back the same question under the downgraded credential;
+        (4) exercise a downgrade committed mid-query at the authorization barrier.
+        """
+        case_file = Path(case_path) if case_path is not None else (
+            self.project_root / "sample_data" / "credential_downgrade_case.json"
+        )
+        case = read_json_file(case_file) if case_file.is_file() else _FALLBACK_DOWNGRADE_CASE
+
+        query_id = str(case["query_id"])
+        session_id = str(case["session_id"])
+        cred_id = str(case["credential_id"])
+        as_of = case.get("as_of_utc")
+        dg = case["downgrade"]
+        turns = [
+            TurnUtterance(
+                turn_index=int(t["turn_index"]),
+                speaker=str(t.get("speaker", cred_id)),
+                text=str(t["text"]),
+            )
+            for t in case["turns"]
+        ]
+        expectations = case.get("scope_expectations", {})
+        section_ids = list(expectations.get("section_specific_rule_ids", []))
+        general_ids = list(expectations.get("general_universal_rule_ids", []))
+        canaries = list(case.get("forbidden_canaries_after_downgrade", []))
+
+        start_state = self.credential_downgrade.get_state(cred_id)
+        start_summary = (
+            {
+                "clearance": start_state.clearance,
+                "credential_version": start_state.credential_version,
+                "last_downgrade_id": start_state.last_downgrade_id,
+            }
+            if start_state is not None
+            else None
+        )
+
+        # Stage A: before downgrade — full signing of the same question.
+        before = self.query_troubleshooting(
+            session_id=session_id,
+            turns=turns,
+            credential=cred_id,
+            as_of_utc=as_of,
+            query_id=query_id,
+        )
+        before_history = self.read_issuance_history(query_id)
+        before_issuance = before_history[0] if before_history else before["issuance"]
+        before_cited = list(before["troubleshooting_sheet"]["cited_rule_ids"])
+        before_canary_hits = _canary_scan(before, canaries)
+
+        # Stage B: downgrade delivery with simulated timeout and same-key retry.
+        request = CredentialDowngradeRequest(
+            credential_id=cred_id,
+            new_clearance=str(dg["new_clearance"]),
+            downgrade_id=str(dg["downgrade_id"]),
+            reason=str(dg.get("reason", "")),
+            actor_id=str(dg.get("actor_id", "CREDENTIAL_AUTHORITY")),
+        )
+        delivery = self.deliver_credential_downgrade_with_timeout_retry(request)
+        after_state = self.credential_downgrade.get_state(cred_id)
+        after_summary = (
+            {
+                "clearance": after_state.clearance,
+                "credential_version": after_state.credential_version,
+                "last_downgrade_id": after_state.last_downgrade_id,
+            }
+            if after_state is not None
+            else None
+        )
+
+        # Stage C: after downgrade — re-run the SAME question and read back its issuance.
+        after = self.query_troubleshooting(
+            session_id=session_id,
+            turns=turns,
+            credential=cred_id,
+            as_of_utc=as_of,
+            query_id=query_id,
+        )
+        history = self.read_issuance_history(query_id)
+        after_issuance = history[-1] if history else after["issuance"]
+        after_cited = list(after["troubleshooting_sheet"]["cited_rule_ids"])
+        after_canary_hits = _canary_scan(after, canaries)
+
+        readback = {
+            "query_id": query_id,
+            "issuance_count": len(history),
+            "sequences": [
+                {
+                    "seq": h.get("seq"),
+                    "issuance_id": h.get("issuance_id"),
+                    "issuance_status": h.get("issuance_status"),
+                    "sheet_status": h.get("sheet_status"),
+                    "credential_clearance": h.get("credential_clearance"),
+                    "credential_version": h.get("credential_version"),
+                    "downgrade_id": h.get("downgrade_id"),
+                    "signed_rule_ids": h.get("signed_rule_ids", []),
+                    "withheld_rule_ids": [w["rule_id"] for w in h.get("withheld", [])],
+                    "leakage_passed": h.get("leakage_check", {}).get("passed"),
+                }
+                for h in history
+            ],
+            "before_issuance": before_issuance,
+            "after_issuance": after_issuance,
+        }
+
+        # Stage D: downgrade committed mid-query at the authorization barrier (fresh engine).
+        mid_summary: dict[str, Any] = {}
+        with tempfile.TemporaryDirectory(prefix="railway_downgrade_mid_") as mid_dir:
+            mid_engine = SignalRagEngine(project_root=self.project_root, state_dir=mid_dir)
+            mid_query_id = f"{query_id}-MID"
+            mid_session = f"{session_id}-MID"
+            mid_request = CredentialDowngradeRequest(
+                credential_id=cred_id,
+                new_clearance=str(dg["new_clearance"]),
+                downgrade_id=f"{dg['downgrade_id']}-MID",
+                reason="Mid-query downgrade barrier drill",
+                actor_id="CREDENTIAL_AUTHORITY",
+            )
+
+            def _apply_mid_downgrade() -> None:
+                mid_engine.apply_credential_downgrade(mid_request)
+
+            mid_result = mid_engine.query_troubleshooting(
+                session_id=mid_session,
+                turns=turns,
+                credential=cred_id,
+                as_of_utc=as_of,
+                query_id=mid_query_id,
+                authorization_hook=_apply_mid_downgrade,
+            )
+            mid_history = mid_engine.read_issuance_history(mid_query_id)
+            mid_issuance = mid_history[-1] if mid_history else mid_result["issuance"]
+            mid_cited = list(mid_result["troubleshooting_sheet"]["cited_rule_ids"])
+            mid_canary_hits = _canary_scan(mid_result, canaries)
+            mid_summary = {
+                "downgrade_applied_at": "authorization_barrier_after_parse_before_acl",
+                "credential_state": mid_result["credential_state"],
+                "issuance_status": mid_issuance.get("issuance_status"),
+                "sheet_status": mid_result["troubleshooting_sheet"]["status"],
+                "cited_rule_ids": mid_cited,
+                "leakage_passed": mid_issuance.get("leakage_check", {}).get("passed"),
+                "canary_hits": mid_canary_hits,
+                "applied_once": mid_engine.credential_downgrade.event_count_for_key(
+                    mid_request.downgrade_id
+                )
+                == 1,
+            }
+
+        after_leakage_passed = bool(after_issuance.get("leakage_check", {}).get("passed"))
+        checks = {
+            "before_sheet_verified": before["troubleshooting_sheet"]["status"] == "VERIFIED",
+            "before_issuance_fully_signed": before_issuance.get("issuance_status")
+            == IssuanceStatus.FULLY_SIGNED.value,
+            "before_cites_section_specific": all(sid in before_cited for sid in section_ids),
+            "before_cites_general": all(gid in before_cited for gid in general_ids),
+            "downgrade_timeout_retry_applied_once": bool(delivery["applied_once"]),
+            "retry_was_idempotent_replay": delivery["replay_count"] == 1,
+            "credential_version_advanced_once": (
+                start_summary is not None
+                and after_summary is not None
+                and after_summary["credential_version"] == start_summary["credential_version"] + 1
+                and after_summary["clearance"] == dg["new_clearance"]
+            ),
+            "after_sheet_still_issued": after["troubleshooting_sheet"]["status"]
+            in {"VERIFIED", "ABSTAINED_UNGROUNDED", "ABSTAINED_EMPTY", "ABSTAINED_OOD"},
+            "after_issuance_partially_signed": after_issuance.get("issuance_status")
+            == IssuanceStatus.PARTIALLY_SIGNED.value,
+            "after_cites_general": all(gid in after_cited for gid in general_ids),
+            "after_excludes_section_specific": all(sid not in after_cited for sid in section_ids),
+            "after_leakage_guard_passed": after_leakage_passed,
+            "after_canaries_absent": all(not hit["present"] for hit in after_canary_hits),
+            "same_query_readback_has_two_signings": len(history) == 2
+            and [h.get("seq") for h in history] == [1, 2],
+            "mid_query_downgrade_enforced": (
+                mid_summary.get("credential_state", {}).get("clearance") == dg["new_clearance"]
+                and mid_summary.get("credential_state", {}).get("credential_version") == 2
+                and all(sid not in mid_summary.get("cited_rule_ids", []) for sid in section_ids)
+                and all(gid in mid_summary.get("cited_rule_ids", []) for gid in general_ids)
+                and bool(mid_summary.get("leakage_passed"))
+                and all(not hit["present"] for hit in mid_summary.get("canary_hits", []))
+                and bool(mid_summary.get("applied_once"))
+            ),
+        }
+
+        report = {
+            "mode": "credential_downgrade_drill",
+            "case_id": case.get("case_id"),
+            "title": case.get("title"),
+            "scenario": {
+                "query_id": query_id,
+                "session_id": session_id,
+                "credential_id": cred_id,
+                "as_of_utc": as_of,
+                "turn_text": turns[0].text if turns else "",
+                "start_credential": start_summary,
+                "end_credential": after_summary,
+                "downgrade": dg,
+            },
+            "before": {
+                "voucher_id": before["voucher_id"],
+                "sheet_status": before["troubleshooting_sheet"]["status"],
+                "cited_rule_ids": before_cited,
+                "acl_pruning": before["acl_pruning"],
+                "ttl_filtering": before["ttl_filtering"],
+                "canary_hits": before_canary_hits,
+            },
+            "downgrade_delivery": delivery,
+            "after": {
+                "voucher_id": after["voucher_id"],
+                "sheet_status": after["troubleshooting_sheet"]["status"],
+                "cited_rule_ids": after_cited,
+                "acl_pruning": after["acl_pruning"],
+                "ttl_filtering": after["ttl_filtering"],
+                "canary_hits": after_canary_hits,
+            },
+            "readback_same_query": readback,
+            "mid_query": mid_summary,
+            "checks": checks,
+            "all_checks_passed": all(checks.values()),
+        }
+        report_path = self.state_dir / "credential_downgrade_drill_report.json"
+        atomic_write_json(report_path, report)
+        report["report_path"] = str(report_path)
+        return report
 
     def run_demo_suite(self) -> dict[str, Any]:
         """Run end-to-end sample dialogues and return verified troubleshooting sheets plus reconciliation."""
@@ -498,3 +894,54 @@ class SignalRagEngine:
 def serialize_json(payload: Any) -> str:
     """Serialize response dictionaries cleanly to UTF-8 JSON."""
     return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _canary_scan(payload: Any, canaries: Sequence[str]) -> list[dict[str, Any]]:
+    """Scan a full response payload for verbatim forbidden clause canaries.
+
+    Returns one record per canary with its presence; used by the downgrade drill and
+    tests to prove the post-downgrade sheet/results never surface withheld text.
+    """
+    serialized = json.dumps(payload, ensure_ascii=False)
+    return [
+        {"canary": canary, "present": canary in serialized}
+        for canary in canaries
+    ]
+
+
+_FALLBACK_DOWNGRADE_CASE: dict[str, Any] = {
+    "case_id": "CRED-DOWNGRADE-MIXED-ZPW-01-FALLBACK",
+    "query_id": "Q-CRED-DG-ZPW-MIXED-001",
+    "session_id": "DLG-CRED-DOWNGRADE-04",
+    "credential_id": "OP-BJN-DG-07",
+    "as_of_utc": "2026-06-15T12:00:00Z",
+    "downgrade": {
+        "downgrade_id": "DGD-20260615-OPBJNDG07-0001",
+        "new_clearance": "PUBLIC",
+        "reason": "Personal credential downgrade drill",
+        "actor_id": "CREDENTIAL_AUTHORITY",
+    },
+    "turns": [
+        {
+            "turn_index": 1,
+            "speaker": "OP-BJN-DG-07",
+            "text": (
+                "ZPW-2000A 2600Hz载频区段红光带闪现，请在同一张依据单里同时回答两部分："
+                "第一部分是全路通用规程，跨线谐波邻线干扰时怎样复核电缆模拟网络长度补偿档位与"
+                "扼流变压器变比，怎样检查机械绝缘节SVA空芯线圈阻抗平衡和防雷模拟网络接地电阻；"
+                "第二部分是北京电务段本段京沪高铁的作业规程，衰耗盘轨出1电压低于240mV且轨入正常时，"
+                "按什么顺序逐级分段排查，能不能不核对发送电平就直接甩开调谐单元恢复？"
+            ),
+        }
+    ],
+    "scope_expectations": {
+        "general_universal_rule_ids": ["TG-ZPW2000A-OVERLAP-R4"],
+        "section_specific_rule_ids": ["TG-ZPW2000A-2024-R2"],
+    },
+    "forbidden_canaries_after_downgrade": [
+        "值班员应先核对衰耗盘面板",
+        "126V–170V",
+        "严禁盲目甩开调谐单元",
+        "室外BA/SVA空芯线圈",
+    ],
+}

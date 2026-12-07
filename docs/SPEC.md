@@ -11,6 +11,8 @@
 - `relay_span_verifier`（无上游业务依赖）：输入 `GroundableClause` 与查询词元组，输出 `TroubleshootingBasisSheet`（含逐句 `VerifiedCitation` 与 `SpanMismatchDiagnostic`）。
 - `rail_rule_versioner`（仅依赖 `core/signal_db.py`）：在 SQLite WAL 中维护 `tech_rules` 与 `acl_policies` 的 `row_version` 乐观锁与纪元快照 `PolicyEpochSnapshot`。
 - `signal_rag_journal`（仅依赖 `core/signal_db.py`）：持久化 `BasisSheetAuditRecord` 与 `InvalidationAuditRecord`，提供一致性对账与原子 JSON 清单导出。
+- `credential_downgrade`（依赖 `core/signal_db.py` 与 `depot_acl_pruner` 契约）：维护可变个人凭证密级与单调 `credential_version`，在 SQLite WAL 中以 `downgrade_id` 为主键做幂等降密；同一笔降密的超时重试回放原 `DowngradeOutcome`，凭证版本与 `credential_events` 严格只生效一次，并联动 ACL/排序缓存失效与台账。
+- `issuance_signing`（依赖 `relay_span_verifier` 契约与 `core/signal_db.py`）：按稳定 `query_id` 持久化 `IssuanceVerdict` 签发序列；将引文按 `(ScopeClass, clause_family_id)` 分 facet，与同一问上一版签发的结论依据对账，输出 `SIGNED` / `UNSIGNABLE_BASIS_WITHDRAWN` / `NO_SIGNABLE_BASIS` 裁决、不含条文正文的 `WithheldClauseRef` 清单以及逐证据串的 `LeakageCheck`。
 
 ## 2. 核心数学公式与数值容限
 
@@ -54,3 +56,9 @@
 | `ERR_SPAN_HASH_MISMATCH` | `relay_span_verifier` | 引文内容或 SHA-256 摘要被篡改 |
 | `ERR_ABOLISHED_CLAUSE_CITED` | `relay_span_verifier` | 试图引用非 ACTIVE 状态条文 |
 | `ERR_STALE_VERSION` | `rail_rule_versioner` | SQLite WAL 乐观锁拒绝陈旧 `expected_version` 写入 |
+| `OK_DOWNGRADE_APPLIED` | `credential_downgrade` | 首次提交的个人凭证降密已生效（密级下调、版本 +1、写一条事件） |
+| `OK_DOWNGRADE_IDEMPOTENT_REPLAY` | `credential_downgrade` | 同一 `downgrade_id` 超时重试命中幂等台账，回放原裁决且不再变更凭证 |
+| `ERR_DOWNGRADE_TARGET_NOT_LOWER` | `credential_downgrade` | 降密目标密级不低于当前密级，拒绝变更 |
+| `ERR_INVALID_CLEARANCE` / `ERR_UNKNOWN_CREDENTIAL` | `credential_downgrade` | 非法密级标签 / 未知凭证号 |
+| `UNSIGNABLE_BASIS_WITHDRAWN` | `issuance_signing` | 结论原依据条文在当前凭证下被 ACL 抽走，该结论不予签发（通用段仍可单独签发时整单为 `PARTIALLY_SIGNED`） |
+| `ERR_QUERY_ID_REQUIRED` / `ERR_ISSUANCE_NOT_FOUND` | `server` | 签发回读接口缺少 `query_id` / 指定序号签发单不存在 |
